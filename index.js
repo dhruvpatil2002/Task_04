@@ -8,7 +8,7 @@ const messagesRouter    = require('./Route/MessageRoute');
 const seenRouter        = require('./Route/MessageSeenRoute');
 
 const app  = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 7000;
 
 // ─── MIDDLEWARE ───────────────────────────────────────────────────────────────
 app.use(express.json());
@@ -67,6 +67,7 @@ app.use('/api/communities/:communityId/messages', messagesRouter);
 // GET  /api/communities/:communityId/messages/:messageId/seen/stats
 // POST /api/seen/batch-counts
 app.use('/api', seenRouter);
+
 
 // ─── 404 + ERROR HANDLERS ────────────────────────────────────────────────────
 app.use((_req, res) =>

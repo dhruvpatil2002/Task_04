@@ -1,41 +1,48 @@
 const express = require('express');
 const router = express.Router({ mergeParams: true });
-const {
-  createMessage,
-  getMessageById,
-  getMessagesByCommunity,
-  updateMessage,
-  deleteMessage,
-} = require('../models/MessageModel');
-const { incrementMessageCount } = require('../models/CommunityModel');
-const { messageRules } = require('../Config/Validators');
+const { body, param, query, validationResult } = require('express-validator');
+const crypto = require('node:crypto');
+const db = require('../Models/SingleTableModel');
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AGENT ROUTES — posting & managing messages
-// ─────────────────────────────────────────────────────────────────────────────
+function validate(req, res, next) {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      error: 'Validation failed',
+      details: errors.array().map((e) => ({ field: e.path, message: e.msg })),
+    });
+  }
+  next();
+}
+
+// ─── MESSAGE OPERATIONS ──────────────────────────────────────────────────────
 
 /**
- * POST /api/communities/:communityId/messages
- * Agent posts a new trade message to a community
- *
- * Body: { agentId, agentName, messageType, message, tradeDetails? }
- * tradeDetails: { stock, entryPrice, targetPrice, stopLoss, quantity, action }
+ * POST /api/communities/:communityId/messages - Create message
  */
-router.post('/', messageRules.create, async (req, res) => {
+router.post('/', [
+  body('agentId').notEmpty(),
+  body('agentName').notEmpty(),
+  body('messageType').notEmpty(),
+  body('message').notEmpty(),
+  body('tradeDetails').optional().isObject(),
+  validate,
+], async (req, res) => {
   try {
     const { agentId, agentName, messageType, message, tradeDetails } = req.body;
+    const communityId = req.params.communityId;
+    const messageId = `MSG#${Date.now()}#${crypto.randomUUID().slice(0, 8)}`;
 
-    const newMessage = await createMessage({
-      communityId: req.params.communityId,
+    const newMessage = await db.create('message', {
+      communityId,
+      messageId,
       agentId,
       agentName,
       messageType,
       message,
       tradeDetails,
     });
-
-    // Keep community totalMessages counter in sync
-    await incrementMessageCount(req.params.communityId);
 
     return res.status(201).json({
       success: true,
@@ -48,40 +55,44 @@ router.post('/', messageRules.create, async (req, res) => {
 });
 
 /**
- * GET /api/communities/:communityId/messages
- * Get all messages for a community (with optional filters and pagination)
- *
- * Query: ?messageType=trade&agentId=xxx&limit=20&lastKey=...&ascending=false
+ * GET /api/communities/:communityId/messages - List messages
  */
-router.get('/', messageRules.listByCommunity, async (req, res) => {
+router.get('/', [
+  query('limit').optional().isInt({ min: 1, max: 100 }).toInt(),
+  validate,
+], async (req, res) => {
   try {
     const { messageType, agentId, limit, lastKey, ascending } = req.query;
+    const communityId = req.params.communityId;
 
     let parsedLastKey = null;
     if (lastKey) {
       try {
         parsedLastKey = JSON.parse(decodeURIComponent(lastKey));
       } catch {
-        return res.status(400).json({ success: false, error: 'Invalid lastKey parameter' });
+        return res.status(400).json({ success: false, error: 'Invalid lastKey' });
       }
     }
 
-    const result = await getMessagesByCommunity({
-      communityId: req.params.communityId,
-      messageType,
-      agentId,
-      limit: limit || 20,
-      lastKey: parsedLastKey,
-      ascending: ascending === 'true',
-    });
+    // Query CommunityMessages GSI
+    const params = {
+      TableName: 'RA-Panel',
+      IndexName: 'CommunityMessages',
+      KeyConditionExpression: 'communityId = :cid',
+      ExpressionAttributeValues: { ':cid': communityId },
+      Limit: parseInt(limit) || 20,
+      ScanIndexForward: ascending !== 'true', // Latest first by default
+      ...(parsedLastKey && { ExclusiveStartKey: parsedLastKey }),
+    };
 
+    const result = await db.docClient.send(new QueryCommand(params));
+    
     return res.json({
       success: true,
-      communityId: req.params.communityId,
-      ...result,
-      // Encode lastKey for safe URL transmission
-      nextPageCursor: result.lastKey
-        ? encodeURIComponent(JSON.stringify(result.lastKey))
+      communityId,
+      messages: result.Items || [],
+      nextPageCursor: result.LastEvaluatedKey 
+        ? encodeURIComponent(JSON.stringify(result.LastEvaluatedKey))
         : null,
     });
   } catch (err) {
@@ -91,15 +102,14 @@ router.get('/', messageRules.listByCommunity, async (req, res) => {
 });
 
 /**
- * GET /api/communities/:communityId/messages/:messageId
- * Get a single message by ID
+ * GET /api/communities/:communityId/messages/:messageId - Single message
  */
 router.get('/:messageId', async (req, res) => {
   try {
-    const message = await getMessageById(
-      req.params.communityId,
-      req.params.messageId
-    );
+    const message = await db.get('message', {
+      communityId: req.params.communityId,
+      messageId: req.params.messageId,
+    });
 
     if (!message) {
       return res.status(404).json({ success: false, error: 'Message not found' });
@@ -113,32 +123,22 @@ router.get('/:messageId', async (req, res) => {
 });
 
 /**
- * PATCH /api/communities/:communityId/messages/:messageId
- * Agent updates their message
- *
- * Body: { message?, messageType?, tradeDetails? }
- * Note: In production, verify req.body.agentId matches the message's agentId
+ * PATCH /api/communities/:communityId/messages/:messageId - Update message
  */
-router.patch('/:messageId', messageRules.update, async (req, res) => {
+router.patch('/:messageId', [
+  body('message').optional().isString(),
+  body('messageType').optional().isString(),
+  body('tradeDetails').optional().isObject(),
+  validate,
+], async (req, res) => {
   try {
-    const { communityId, messageId } = req.params;
+    const updated = await db.update('message', {
+      communityId: req.params.communityId,
+      messageId: req.params.messageId,
+    }, req.body);
 
-    // Ownership check — fetch message first
-    const existing = await getMessageById(communityId, messageId);
-    if (!existing) {
-      return res.status(404).json({ success: false, error: 'Message not found' });
-    }
-    // Uncomment when auth middleware is set up:
-    // if (existing.agentId !== req.user.agentId) {
-    //   return res.status(403).json({ success: false, error: 'Forbidden — not your message' });
-    // }
-
-    const updated = await updateMessage(communityId, messageId, req.body);
     return res.json({ success: true, message: updated });
   } catch (err) {
-    if (err.name === 'ConditionalCheckFailedException') {
-      return res.status(404).json({ success: false, error: 'Message not found' });
-    }
     console.error('[PATCH /messages/:messageId]', err);
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -146,16 +146,15 @@ router.patch('/:messageId', messageRules.update, async (req, res) => {
 
 /**
  * DELETE /api/communities/:communityId/messages/:messageId
- * Agent deletes their message
  */
 router.delete('/:messageId', async (req, res) => {
   try {
-    await deleteMessage(req.params.communityId, req.params.messageId);
-    return res.json({ success: true, message: 'Message deleted successfully' });
+    await db.remove('message', {
+      communityId: req.params.communityId,
+      messageId: req.params.messageId,
+    });
+    return res.json({ success: true, message: 'Message deleted' });
   } catch (err) {
-    if (err.name === 'ConditionalCheckFailedException') {
-      return res.status(404).json({ success: false, error: 'Message not found' });
-    }
     console.error('[DELETE /messages/:messageId]', err);
     return res.status(500).json({ success: false, error: err.message });
   }
